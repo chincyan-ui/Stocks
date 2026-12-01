@@ -3,8 +3,10 @@ import os
 import sys
 import time
 from typing import Any
+from urllib.parse import urljoin
 
 import requests
+from bs4 import BeautifulSoup, Tag
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -24,12 +26,20 @@ class TelegramPushError(Exception):
     """Telegram 消息推送失败"""
 
 
+def parse_bool(val: str) -> bool:
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def load_config() -> dict[str, Any]:
     token = os.environ.get("TG_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TG_CHAT_ID", "").strip()
     zlib_url = os.environ.get("ZLIB_URL", "https://z-library.sk").strip().rstrip("/")
+    zlib_path = os.environ.get("ZLIB_PATH", "/").strip()
+    if not zlib_path.startswith("/"):
+        zlib_path = "/" + zlib_path
     zlib_cookie = os.environ.get("ZLIB_COOKIE", "").strip()
     raw_limit = os.environ.get("BOOK_LIMIT", "10").strip()
+    test_mode = parse_bool(os.environ.get("TEST_MODE", "0"))
 
     if not token:
         raise ConfigError("缺少必填环境变量 TG_BOT_TOKEN")
@@ -49,8 +59,10 @@ def load_config() -> dict[str, Any]:
         "tg_token": token,
         "tg_chat_id": chat_id,
         "zlib_url": zlib_url,
+        "zlib_path": zlib_path,
         "zlib_cookie": zlib_cookie,
         "book_limit": book_limit,
+        "test_mode": test_mode,
     }
 
 
@@ -79,6 +91,7 @@ def build_session(cookie: str = "", total_retries: int = 3, backoff_factor: floa
         ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Referer": "https://z-library.sk/",
     }
     if cookie:
         headers["Cookie"] = cookie
@@ -87,25 +100,160 @@ def build_session(cookie: str = "", total_retries: int = 3, backoff_factor: floa
     return session
 
 
-def fetch_books(session: requests.Session, base_url: str, limit: int) -> list[dict[str, str]]:
-    """
-    从目标站点拉取最多 limit 条书目。
-    此处先请求站点首页/列表接口做连通性验证；若需解析特定列表页或搜索页，
-    可在下方补充 HTML / JSON 解析逻辑。
-    """
-    target_url = f"{base_url}/"
-    logger.info("正在请求书源站点: %s (目标数量: %d)", target_url, limit)
+def _clean_text(val: str | None) -> str:
+    if not val:
+        return ""
+    return " ".join(val.split()).strip()
+
+
+def _extract_from_card(card: Tag, base_url: str) -> dict[str, str] | None:
+    """从单个书目卡片/行节点中提取书名、作者、格式与链接"""
+    title_el = (
+        card.select_one('[itemprop="name"]')
+        or card.select_one('a[href*="/book/"]')
+        or card.select_one('h3 a, h4 a, .book-title a, .title a')
+    )
+    title = _clean_text(title_el.get("title") or title_el.get_text() if title_el else "")
+    if not title:
+        title = _clean_text(card.get("title"))
+
+    link_el = title_el if (isinstance(title_el, Tag) and title_el.name == "a" and title_el.get("href")) else (
+        card.select_one('a[href*="/book/"]') or card.select_one("a[href]")
+    )
+    href = _clean_text(link_el.get("href") if isinstance(link_el, Tag) else "")
+    full_url = urljoin(base_url + "/", href) if href else base_url
+
+    author_el = (
+        card.select_one('[itemprop="author"]')
+        or card.select_one('a[href*="/author/"]')
+        or card.select_one('.authors a, .author a, .book-author, .author')
+    )
+    author = _clean_text(author_el.get_text() if author_el else "")
+
+    ext_el = (
+        card.select_one('[itemprop="bookFormat"]')
+        or card.select_one('.book-property__extension .property_value, .extension, .format, .badge-ext')
+    )
+    ext = _clean_text(ext_el.get_text() if ext_el else "").upper()
+    if not ext:
+        card_text = card.get_text(" ", strip=True).upper()
+        for fmt in ("EPUB", "PDF", "MOBI", "AZW3", "DJVU", "FB2", "TXT"):
+            if f" {fmt} " in f" {card_text} ":
+                ext = fmt
+                break
+
+    if not title:
+        return None
+
+    return {
+        "title": title,
+        "author": author or "未知作者",
+        "ext": ext,
+        "url": full_url,
+    }
+
+
+def parse_books_html(html: str, base_url: str, limit: int) -> list[dict[str, str]]:
+    """使用 BeautifulSoup 解析页面书目，支持多种常见列表容器"""
+    soup = BeautifulSoup(html, "html.parser")
+
+    page_title = _clean_text(soup.title.get_text() if soup.title else "")
+    logger.info("页面标题: %s | HTML 字符长度: %d", page_title or "<无标题>", len(html))
+
+    # 常见书目卡片/行选择器按优先级排列
+    candidate_selectors = [
+        "z-bookcard",
+        ".resItemBox",
+        ".book-item",
+        ".book-card",
+        '[data-book_id]',
+        "table tr",
+    ]
+
+    matched_cards: list[Tag] = []
+    used_selector = ""
+    for sel in candidate_selectors:
+        nodes = soup.select(sel)
+        # 过滤掉纯表头行
+        if sel == "table tr":
+            nodes = [n for n in nodes if n.find("td") and n.find("a")]
+        if nodes:
+            matched_cards = nodes
+            used_selector = sel
+            break
+
+    logger.info("匹配选择器: %s | 候选节点数: %d", used_selector or "<无匹配>", len(matched_cards))
+
+    books: list[dict[str, str]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for card in matched_cards:
+        item = _extract_from_card(card, base_url)
+        if not item:
+            continue
+        key = (item["title"], item["url"])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        books.append(item)
+        if len(books) >= limit:
+            break
+
+    # 若卡片容器未命中，尝试退化提取包含 /book/ 的链接
+    if not books:
+        book_links = soup.select('a[href*="/book/"]')
+        logger.info("进入链接兜底解析，找到 /book/ 链接数: %d", len(book_links))
+        for a_tag in book_links:
+            t = _clean_text(a_tag.get("title") or a_tag.get_text())
+            href = _clean_text(a_tag.get("href"))
+            if not t or len(t) < 2 or not href:
+                continue
+            full_url = urljoin(base_url + "/", href)
+            key = (t, full_url)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            books.append({"title": t, "author": "未知作者", "ext": "", "url": full_url})
+            if len(books) >= limit:
+                break
+
+    logger.info("最终解析出有效书目数: %d", len(books))
+    return books
+
+
+def fetch_books(
+    session: requests.Session,
+    base_url: str,
+    path: str,
+    limit: int,
+    has_cookie: bool,
+) -> list[dict[str, str]]:
+    target_url = f"{base_url}{path}"
+    logger.info("正在请求书源站点: %s (目标数量: %d, 已带 Cookie: %s)", target_url, limit, has_cookie)
 
     try:
-        resp = session.get(target_url, timeout=20)
+        resp = session.get(target_url, timeout=20, allow_redirects=True)
+        logger.info(
+            "响应状态: HTTP %d | 最终 URL: %s | 跳转次数: %d",
+            resp.status_code,
+            resp.url,
+            len(resp.history),
+        )
         resp.raise_for_status()
     except requests.RequestException as exc:
         logger.error("请求书源站点失败: %s", exc)
         return []
 
-    # TODO: 根据实际页面结构或搜索结果提取书目字段：
-    # {"title": "...", "author": "...", "ext": "EPUB", "url": "..."}
-    books: list[dict[str, str]] = []
+    html = resp.text
+    lower_html = html.lower()
+    if any(k in lower_html for k in ("cf-browser-verification", "just a moment...", "challenge-platform", "sign in", "log in")):
+        logger.warning("检测到疑似登录页、人机验证或拦截页提示，可能导致书目为空")
+
+    books = parse_books_html(html, base_url, limit)
+    if not books:
+        snippet = " ".join(html[:600].split())
+        logger.warning("未解析到任何书目，HTML 片段预览: %s", snippet)
+
     return books[:limit]
 
 
@@ -165,7 +313,6 @@ def send_telegram_message(
         try:
             resp = session.post(endpoint, json=payload, timeout=20)
 
-            # 处理 Telegram 429 频率限制
             if resp.status_code == 429:
                 retry_after = 5
                 try:
@@ -199,7 +346,6 @@ def send_telegram_message(
             logger.warning("请求 Telegram 网络异常 (%d/%d): %s", attempt, max_attempts, exc)
         except TelegramPushError as exc:
             last_error = exc
-            # 若是 Markdown 解析失败，降级为纯文本重试一次
             if parse_mode and ("can't parse entities" in str(exc).lower() or "parse entities" in str(exc).lower()):
                 logger.warning("Markdown 格式解析失败，切换为纯文本重试")
                 payload.pop("parse_mode", None)
@@ -222,7 +368,25 @@ def main() -> int:
         return 1
 
     session = build_session(cookie=cfg["zlib_cookie"])
-    books = fetch_books(session, cfg["zlib_url"], cfg["book_limit"])
+
+    if cfg["test_mode"]:
+        logger.info("TEST_MODE 已开启，使用示例书目测试 Telegram 推送")
+        books = [
+            {
+                "title": "示例书目：深度工作",
+                "author": "Cal Newport",
+                "ext": "EPUB",
+                "url": cfg["zlib_url"],
+            }
+        ]
+    else:
+        books = fetch_books(
+            session=session,
+            base_url=cfg["zlib_url"],
+            path=cfg["zlib_path"],
+            limit=cfg["book_limit"],
+            has_cookie=bool(cfg["zlib_cookie"]),
+        )
 
     if not books:
         logger.warning("本次未获取到可推送的书目，跳过发送")
