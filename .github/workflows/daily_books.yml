@@ -33,6 +33,12 @@ jobs:
             pip install requests
           fi
 
+      - name: Verify script path
+        run: |
+          pwd
+          ls -la
+          test -f push_books.py || find . -maxdepth 3 -name "*push_books*"
+
       - name: Run daily book pusher
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
