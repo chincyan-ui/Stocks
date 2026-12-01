@@ -46,4 +46,5 @@ jobs:
           ZLIB_URL: ${{ vars.ZLIB_URL || 'https://z-library.sk' }}
           ZLIB_COOKIE: ${{ secrets.ZLIB_COOKIE }}
           BOOK_LIMIT: ${{ vars.BOOK_LIMIT || '10' }}
+          TEST_MODE: "1"
         run: python push_books.py
