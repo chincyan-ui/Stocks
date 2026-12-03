@@ -2,9 +2,13 @@ import logging
 import os
 import random
 import re
+import sqlite3
 import sys
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -22,18 +26,16 @@ TRADITIONAL_CHARS = set(
     "國萬與專業學書點體開關東門馬龍鳳華慶實讓說請讀論觀類際這從對時機後戰業進發種裡邊處餘備圖館網路軟體硬體資料庫"
 )
 
-DEFAULT_TOPICS = [
-    "计算机",
-    "人工智能",
-    "历史",
-    "心理学",
-    "经济学",
+# 限定五大主题
+ALLOWED_TOPICS = [
     "文学",
-    "科学",
-    "哲学",
-    "传记",
-    "数学",
+    "历史",
+    "财经",
+    "社科",
+    "人文",
 ]
+
+DEFAULT_DB_PATH = "./data/pushed_books.db"
 
 
 class ConfigError(Exception):
@@ -42,6 +44,90 @@ class ConfigError(Exception):
 
 class TelegramPushError(Exception):
     """Telegram 消息推送失败"""
+
+
+class HistoryStore:
+    """基于 SQLite 的已推送书目历史记录存储"""
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        path_obj = Path(db_path)
+        if path_obj.parent and str(path_obj.parent) not in ("", "."):
+            path_obj.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=15)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pushed_books (
+                    dedup_key TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    topic TEXT NOT NULL,
+                    pushed_date TEXT NOT NULL,
+                    pushed_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pushed_date ON pushed_books(pushed_date)"
+            )
+            conn.commit()
+
+    @staticmethod
+    def make_dedup_key(title: str, author: str) -> str:
+        norm_title = re.sub(r"[\s\W_]+", "", title.lower())
+        norm_author = re.sub(r"[\s\W_]+", "", author.lower())
+        return f"{norm_title}::{norm_author}"
+
+    def is_pushed(self, title: str, author: str) -> bool:
+        key = self.make_dedup_key(title, author)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM pushed_books WHERE dedup_key = ? LIMIT 1",
+                (key,),
+            ).fetchone()
+        return row is not None
+
+    def record_books(self, books: list[dict[str, str]]) -> None:
+        if not books:
+            return
+        now = datetime.now(timezone.utc)
+        pushed_date = now.strftime("%Y-%m-%d")
+        pushed_at = now.isoformat(timespec="seconds")
+
+        rows = [
+            (
+                self.make_dedup_key(b.get("title", ""), b.get("author", "")),
+                b.get("title", ""),
+                b.get("author", ""),
+                b.get("topic", ""),
+                pushed_date,
+                pushed_at,
+            )
+            for b in books
+            if b.get("title")
+        ]
+        if not rows:
+            return
+
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO pushed_books
+                    (dedup_key, title, author, topic, pushed_date, pushed_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            conn.commit()
+        logger.info("已将 %d 条书目写入历史去重库 (%s)", len(rows), self.db_path)
 
 
 def is_simplified_chinese(text: str) -> bool:
@@ -58,11 +144,17 @@ def load_config() -> dict[str, Any]:
     chat_id = os.environ.get("TG_CHAT_ID", "").strip()
     raw_limit = os.environ.get("BOOK_LIMIT", "5").strip()
     topic = os.environ.get("BOOK_TOPIC", "").strip()
+    db_path = os.environ.get("HISTORY_DB_PATH", DEFAULT_DB_PATH).strip() or DEFAULT_DB_PATH
 
     if not token:
         raise ConfigError("缺少必填环境变量 TG_BOT_TOKEN")
     if not chat_id:
         raise ConfigError("缺少必填环境变量 TG_CHAT_ID")
+
+    if topic and topic not in ALLOWED_TOPICS:
+        raise ConfigError(
+            f"BOOK_TOPIC 仅支持以下限定主题: {', '.join(ALLOWED_TOPICS)}，当前值: {topic}"
+        )
 
     try:
         limit = int(raw_limit)
@@ -76,6 +168,7 @@ def load_config() -> dict[str, Any]:
         "tg_chat_id": chat_id,
         "book_limit": limit,
         "topic": topic,
+        "db_path": db_path,
     }
 
 
@@ -96,33 +189,68 @@ def build_session(total_retries: int = 3, backoff_factor: float = 1.5) -> reques
     session.mount("http://", adapter)
     session.headers.update(
         {
-            "User-Agent": "DailyBooksBot/1.0 (+https://github.com)",
+            "User-Agent": "DailyBooksBot/1.2 (+https://github.com)",
             "Accept": "application/json, text/plain, */*",
         }
     )
     return session
 
 
-def fetch_simplified_books(session: requests.Session, limit: int, topic: str = "") -> list[dict[str, str]]:
+def build_book_links(doc: dict[str, Any], title: str) -> dict[str, str]:
+    key = (doc.get("key") or "").strip()
+    ol_url = f"https://openlibrary.org{key}" if key else f"https://openlibrary.org/search?q={quote(title)}"
+
+    ia_list = doc.get("ia") or []
+    ia_id = next((str(item).strip() for item in ia_list if str(item).strip()), "")
+
+    if ia_id:
+        return {
+            "primary_label": "下载/借阅页",
+            "primary_url": f"https://archive.org/details/{quote(ia_id)}",
+            "alt_label": "文件目录",
+            "alt_url": f"https://archive.org/download/{quote(ia_id)}",
+        }
+
+    return {
+        "primary_label": "书目详情",
+        "primary_url": ol_url,
+        "alt_label": "资源检索",
+        "alt_url": f"https://archive.org/search?query={quote(title)}",
+    }
+
+
+def fetch_simplified_books(
+    session: requests.Session,
+    store: HistoryStore,
+    limit: int,
+    topic: str = "",
+) -> list[dict[str, str]]:
     """
-    通过公开书目检索接口获取中文图书记录，并过滤出简体中文书目。
-    若指定主题未凑够 limit 本，会自动补充其他主题。
+    从限定主题（文学、历史、财经、社科、人文）检索简体中文书目，
+    过滤已推送历史记录，并生成直接下载或检索链接。
     """
-    topics = [topic] if topic else random.sample(DEFAULT_TOPICS, k=min(4, len(DEFAULT_TOPICS)))
     if topic:
-        extra = [t for t in DEFAULT_TOPICS if t != topic]
+        extra = [t for t in ALLOWED_TOPICS if t != topic]
         random.shuffle(extra)
-        topics.extend(extra[:3])
+        topics = [topic] + extra
+    else:
+        topics = ALLOWED_TOPICS.copy()
+        random.shuffle(topics)
 
     books: list[dict[str, str]] = []
-    seen_titles: set[str] = set()
+    seen_keys: set[str] = set()
+    skipped_history = 0
 
     for q in topics:
         if len(books) >= limit:
             break
         url = "https://openlibrary.org/search.json"
-        params = {"q": q, "limit": 30}
-        logger.info("正在检索主题 [%s] 获取中文书目...", q)
+        params = {
+            "q": q,
+            "limit": 50,
+            "fields": "key,title,author_name,first_publish_year,ia",
+        }
+        logger.info("正在检索限定主题 [%s] 获取简体中文书目...", q)
 
         try:
             resp = session.get(url, params=params, timeout=20)
@@ -141,41 +269,80 @@ def fetch_simplified_books(session: requests.Session, limit: int, topic: str = "
             authors = doc.get("author_name") or []
             author = ", ".join(str(a).strip() for a in authors[:2] if str(a).strip()) or "未知作者"
             year = doc.get("first_publish_year")
-            key = (doc.get("key") or "").strip()
-            book_url = f"https://openlibrary.org{key}" if key else "https://openlibrary.org"
 
-            if not title or title in seen_titles:
+            if not title:
                 continue
             if not is_simplified_chinese(title):
                 continue
+            if re.search(r"[\u4e00-\u9fff]", author) and not is_simplified_chinese(author):
+                continue
 
-            seen_titles.add(title)
-            ext = str(year) if year else ""
+            dedup_key = store.make_dedup_key(title, author)
+            if dedup_key in seen_keys:
+                continue
+            if store.is_pushed(title, author):
+                skipped_history += 1
+                continue
+
+            seen_keys.add(dedup_key)
+            links = build_book_links(doc, title)
             books.append(
                 {
+                    "topic": q,
                     "title": title,
                     "author": author,
-                    "ext": ext,
-                    "url": book_url,
+                    "ext": str(year) if year else "",
+                    **links,
                 }
             )
             if len(books) >= limit:
                 break
 
-    logger.info("最终筛选出简体中文书目数: %d", len(books))
+    logger.info(
+        "本次跳过历史已推 %d 本，最终筛选出新书目 %d 本",
+        skipped_history,
+        len(books),
+    )
     return books[:limit]
 
 
-def build_message(books: list[dict[str, str]]) -> str:
-    lines = [f"📚 今日简体中文书单（{len(books)} 本）\n"]
+def build_messages(books: list[dict[str, str]], max_len: int = 3900) -> list[str]:
+    header = f"📚 今日简体中文书单（{len(books)} 本｜文学·历史·财经·社科·人文）"
+    blocks: list[str] = []
+
     for idx, book in enumerate(books, start=1):
         title = book.get("title") or "未知书名"
         author = book.get("author") or "未知作者"
+        topic = book.get("topic") or ""
         ext = book.get("ext", "").strip()
-        url = book.get("url") or "https://openlibrary.org"
-        tag = f" ({ext})" if ext else ""
-        lines.append(f"{idx}. {title}{tag} — {author}\n{url}")
-    return "\n\n".join(lines)
+        year_tag = f" ({ext})" if ext else ""
+        topic_tag = f"[{topic}] " if topic else ""
+
+        p_label = book.get("primary_label", "详情")
+        p_url = book.get("primary_url", "")
+        a_label = book.get("alt_label", "检索")
+        a_url = book.get("alt_url", "")
+
+        block = (
+            f"{idx}. {topic_tag}{title}{year_tag} — {author}\n"
+            f"   🔗 {p_label}: {p_url}\n"
+            f"   📥 {a_label}: {a_url}"
+        )
+        blocks.append(block)
+
+    messages: list[str] = []
+    current = header
+    for block in blocks:
+        candidate = f"{current}\n\n{block}"
+        if len(candidate) > max_len and current != header:
+            messages.append(current)
+            current = block
+        else:
+            current = candidate
+
+    if current:
+        messages.append(current)
+    return messages
 
 
 def send_telegram_message(
@@ -230,25 +397,33 @@ def main() -> int:
         logger.error("配置错误: %s", exc)
         return 1
 
+    store = HistoryStore(cfg["db_path"])
     session = build_session()
-    books = fetch_simplified_books(session=session, limit=cfg["book_limit"], topic=cfg["topic"])
+    books = fetch_simplified_books(
+        session=session,
+        store=store,
+        limit=cfg["book_limit"],
+        topic=cfg["topic"],
+    )
 
     if not books:
-        logger.warning("本次未筛选出符合条件的简体中文书目，跳过推送")
+        logger.warning("本次未筛选出新的符合条件的简体中文书目，跳过推送")
         return 0
 
-    message = build_message(books)
+    messages = build_messages(books)
     try:
-        send_telegram_message(
-            session=session,
-            token=cfg["tg_token"],
-            chat_id=cfg["tg_chat_id"],
-            text=message,
-        )
+        for msg in messages:
+            send_telegram_message(
+                session=session,
+                token=cfg["tg_token"],
+                chat_id=cfg["tg_chat_id"],
+                text=msg,
+            )
     except TelegramPushError as exc:
-        logger.error("推送失败: %s", exc)
+        logger.error("推送失败，本次书目不计入历史去重库: %s", exc)
         return 1
 
+    store.record_books(books)
     return 0
 
 
