@@ -189,7 +189,7 @@ def build_session(total_retries: int = 3, backoff_factor: float = 1.5) -> reques
     session.mount("http://", adapter)
     session.headers.update(
         {
-            "User-Agent": "DailyBooksBot/1.2 (+https://github.com)",
+            "User-Agent": "DailyBooksBot/1.3 (+https://github.com)",
             "Accept": "application/json, text/plain, */*",
         }
     )
@@ -198,7 +198,11 @@ def build_session(total_retries: int = 3, backoff_factor: float = 1.5) -> reques
 
 def build_book_links(doc: dict[str, Any], title: str) -> dict[str, str]:
     key = (doc.get("key") or "").strip()
-    ol_url = f"https://openlibrary.org{key}" if key else f"https://openlibrary.org/search?q={quote(title)}"
+    ol_url = (
+        f"https://openlibrary.org{key}"
+        if key
+        else f"https://openlibrary.org/search?q={quote(title)}"
+    )
 
     ia_list = doc.get("ia") or []
     ia_id = next((str(item).strip() for item in ia_list if str(item).strip()), "")
@@ -219,6 +223,68 @@ def build_book_links(doc: dict[str, Any], title: str) -> dict[str, str]:
     }
 
 
+def _query_openlibrary(
+    session: requests.Session,
+    topic: str,
+    use_fields: bool = True,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    url = "https://openlibrary.org/search.json"
+    params: dict[str, Any] = {
+        "q": topic,
+        "limit": limit,
+    }
+    if use_fields:
+        params["fields"] = "key,title,author_name,first_publish_year,ia"
+
+    resp = session.get(url, params=params, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+    return data.get("docs") or []
+
+
+def _query_archive(
+    session: requests.Session,
+    topic: str,
+    rows: int = 30,
+) -> list[dict[str, Any]]:
+    """备用数据源：直接检索 Internet Archive 条目"""
+    url = "https://archive.org/advancedsearch.php"
+    params: dict[str, Any] = {
+        "q": f'title:("{topic}") OR description:("{topic}")',
+        "fl[]": ["identifier", "title", "creator", "year"],
+        "rows": rows,
+        "page": 1,
+        "output": "json",
+    }
+    resp = session.get(url, params=params, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+    docs = (data.get("response") or {}).get("docs") or []
+
+    normalized: list[dict[str, Any]] = []
+    for item in docs:
+        ident = str(item.get("identifier") or "").strip()
+        creator = item.get("creator")
+        if isinstance(creator, list):
+            authors = [str(a).strip() for a in creator if str(a).strip()]
+        elif creator:
+            authors = [str(creator).strip()]
+        else:
+            authors = []
+
+        normalized.append(
+            {
+                "title": item.get("title"),
+                "author_name": authors,
+                "first_publish_year": item.get("year"),
+                "ia": [ident] if ident else [],
+                "key": "",
+            }
+        )
+    return normalized
+
+
 def fetch_simplified_books(
     session: requests.Session,
     store: HistoryStore,
@@ -227,7 +293,7 @@ def fetch_simplified_books(
 ) -> list[dict[str, str]]:
     """
     从限定主题（文学、历史、财经、社科、人文）检索简体中文书目，
-    过滤已推送历史记录，并生成直接下载或检索链接。
+    遇到 Open Library 422 时自动降级参数并回退至 Internet Archive 检索。
     """
     if topic:
         extra = [t for t in ALLOWED_TOPICS if t != topic]
@@ -244,28 +310,40 @@ def fetch_simplified_books(
     for q in topics:
         if len(books) >= limit:
             break
-        url = "https://openlibrary.org/search.json"
-        params = {
-            "q": q,
-            "limit": 50,
-            "fields": "key,title,author_name,first_publish_year,ia",
-        }
+
         logger.info("正在检索限定主题 [%s] 获取简体中文书目...", q)
+        docs: list[dict[str, Any]] = []
 
         try:
-            resp = session.get(url, params=params, timeout=20)
-            resp.raise_for_status()
-            data = resp.json()
-        except requests.RequestException as exc:
-            logger.warning("请求书目接口失败 (主题=%s): %s", q, exc)
-            continue
-        except ValueError as exc:
-            logger.warning("解析书目 JSON 失败 (主题=%s): %s", q, exc)
-            continue
+            docs = _query_openlibrary(session=session, topic=q, use_fields=True, limit=30)
+        except requests.HTTPError as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+            if status_code == 422:
+                logger.warning("Open Library 返回 422 (主题=%s)，尝试精简参数重试...", q)
+                try:
+                    docs = _query_openlibrary(session=session, topic=q, use_fields=False, limit=20)
+                except requests.RequestException as fallback_exc:
+                    logger.warning("精简参数重试仍失败 (主题=%s): %s", q, fallback_exc)
+            else:
+                logger.warning("请求书目接口失败 (主题=%s): %s", q, exc)
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("请求或解析书目接口失败 (主题=%s): %s", q, exc)
 
-        docs = data.get("docs") or []
+        if not docs:
+            try:
+                logger.info("切换备用源 Internet Archive 检索主题 [%s]...", q)
+                docs = _query_archive(session=session, topic=q, rows=30)
+            except (requests.RequestException, ValueError) as exc:
+                logger.warning("备用源检索失败 (主题=%s): %s", q, exc)
+                continue
+
         for doc in docs:
-            title = (doc.get("title") or "").strip()
+            raw_title = doc.get("title")
+            if isinstance(raw_title, list):
+                title = str(raw_title[0] if raw_title else "").strip()
+            else:
+                title = str(raw_title or "").strip()
+
             authors = doc.get("author_name") or []
             author = ", ".join(str(a).strip() for a in authors[:2] if str(a).strip()) or "未知作者"
             year = doc.get("first_publish_year")
@@ -369,7 +447,12 @@ def send_telegram_message(
                     retry_after = int(resp.json().get("parameters", {}).get("retry_after", 5))
                 except ValueError:
                     pass
-                logger.warning("触发 Telegram 限流 (429)，%d 秒后重试 (%d/%d)", retry_after, attempt, max_attempts)
+                logger.warning(
+                    "触发 Telegram 限流 (429)，%d 秒后重试 (%d/%d)",
+                    retry_after,
+                    attempt,
+                    max_attempts,
+                )
                 time.sleep(retry_after)
                 continue
 
@@ -379,7 +462,10 @@ def send_telegram_message(
                 raise TelegramPushError(
                     f"Telegram API 错误 [code={data.get('error_code', 'N/A')}]: {data.get('description', '未知错误')}"
                 )
-            logger.info("Telegram 消息发送成功 (message_id=%s)", data.get("result", {}).get("message_id"))
+            logger.info(
+                "Telegram 消息发送成功 (message_id=%s)",
+                data.get("result", {}).get("message_id"),
+            )
             return data
         except (requests.RequestException, ValueError, TelegramPushError) as exc:
             last_error = exc
