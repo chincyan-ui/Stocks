@@ -1,12 +1,12 @@
 import logging
 import os
+import random
+import re
 import sys
 import time
 from typing import Any
-from urllib.parse import urljoin
 
 import requests
-from bs4 import BeautifulSoup, Tag
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -15,7 +15,25 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
-logger = logging.getLogger("daily_books")
+logger = logging.getLogger("daily_books_bot")
+
+# 常见繁体字特征集，用于尽量筛出简体中文书名/作者
+TRADITIONAL_CHARS = set(
+    "國萬與專業學書點體開關東門馬龍鳳華慶實讓說請讀論觀類際這從對時機後戰業進發種裡邊處餘備圖館網路軟體硬體資料庫"
+)
+
+DEFAULT_TOPICS = [
+    "计算机",
+    "人工智能",
+    "历史",
+    "心理学",
+    "经济学",
+    "文学",
+    "科学",
+    "哲学",
+    "传记",
+    "数学",
+]
 
 
 class ConfigError(Exception):
@@ -26,31 +44,29 @@ class TelegramPushError(Exception):
     """Telegram 消息推送失败"""
 
 
-def parse_bool(val: str) -> bool:
-    return val.strip().lower() in {"1", "true", "yes", "on"}
+def is_simplified_chinese(text: str) -> bool:
+    if not text:
+        return False
+    if not re.search(r"[\u4e00-\u9fff]", text):
+        return False
+    trad_count = sum(1 for ch in text if ch in TRADITIONAL_CHARS)
+    return trad_count == 0
 
 
 def load_config() -> dict[str, Any]:
     token = os.environ.get("TG_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TG_CHAT_ID", "").strip()
-    zlib_url = os.environ.get("ZLIB_URL", "https://z-library.sk").strip().rstrip("/")
-    zlib_path = os.environ.get("ZLIB_PATH", "/").strip()
-    if not zlib_path.startswith("/"):
-        zlib_path = "/" + zlib_path
-    zlib_cookie = os.environ.get("ZLIB_COOKIE", "").strip()
-    raw_limit = os.environ.get("BOOK_LIMIT", "10").strip()
-    test_mode = parse_bool(os.environ.get("TEST_MODE", "0"))
+    raw_limit = os.environ.get("BOOK_LIMIT", "5").strip()
+    topic = os.environ.get("BOOK_TOPIC", "").strip()
 
     if not token:
         raise ConfigError("缺少必填环境变量 TG_BOT_TOKEN")
     if not chat_id:
         raise ConfigError("缺少必填环境变量 TG_CHAT_ID")
-    if not zlib_url.startswith(("http://", "https://")):
-        raise ConfigError(f"ZLIB_URL 格式无效: {zlib_url}")
 
     try:
-        book_limit = int(raw_limit)
-        if book_limit <= 0:
+        limit = int(raw_limit)
+        if limit <= 0:
             raise ValueError
     except ValueError as exc:
         raise ConfigError(f"BOOK_LIMIT 必须为正整数，当前值: {raw_limit}") from exc
@@ -58,17 +74,13 @@ def load_config() -> dict[str, Any]:
     return {
         "tg_token": token,
         "tg_chat_id": chat_id,
-        "zlib_url": zlib_url,
-        "zlib_path": zlib_path,
-        "zlib_cookie": zlib_cookie,
-        "book_limit": book_limit,
-        "test_mode": test_mode,
+        "book_limit": limit,
+        "topic": topic,
     }
 
 
-def build_session(cookie: str = "", total_retries: int = 3, backoff_factor: float = 1.5) -> requests.Session:
+def build_session(total_retries: int = 3, backoff_factor: float = 1.5) -> requests.Session:
     session = requests.Session()
-
     retry_strategy = Retry(
         total=total_retries,
         connect=total_retries,
@@ -82,207 +94,86 @@ def build_session(cookie: str = "", total_retries: int = 3, backoff_factor: floa
     adapter = HTTPAdapter(max_retries=retry_strategy)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/128.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Referer": "https://z-library.sk/",
-    }
-    if cookie:
-        headers["Cookie"] = cookie
-
-    session.headers.update(headers)
+    session.headers.update(
+        {
+            "User-Agent": "DailyBooksBot/1.0 (+https://github.com)",
+            "Accept": "application/json, text/plain, */*",
+        }
+    )
     return session
 
 
-def _clean_text(val: str | None) -> str:
-    if not val:
-        return ""
-    return " ".join(val.split()).strip()
-
-
-def _extract_from_card(card: Tag, base_url: str) -> dict[str, str] | None:
-    """从单个书目卡片/行节点中提取书名、作者、格式与链接"""
-    title_el = (
-        card.select_one('[itemprop="name"]')
-        or card.select_one('a[href*="/book/"]')
-        or card.select_one('h3 a, h4 a, .book-title a, .title a')
-    )
-    title = _clean_text(title_el.get("title") or title_el.get_text() if title_el else "")
-    if not title:
-        title = _clean_text(card.get("title"))
-
-    link_el = title_el if (isinstance(title_el, Tag) and title_el.name == "a" and title_el.get("href")) else (
-        card.select_one('a[href*="/book/"]') or card.select_one("a[href]")
-    )
-    href = _clean_text(link_el.get("href") if isinstance(link_el, Tag) else "")
-    full_url = urljoin(base_url + "/", href) if href else base_url
-
-    author_el = (
-        card.select_one('[itemprop="author"]')
-        or card.select_one('a[href*="/author/"]')
-        or card.select_one('.authors a, .author a, .book-author, .author')
-    )
-    author = _clean_text(author_el.get_text() if author_el else "")
-
-    ext_el = (
-        card.select_one('[itemprop="bookFormat"]')
-        or card.select_one('.book-property__extension .property_value, .extension, .format, .badge-ext')
-    )
-    ext = _clean_text(ext_el.get_text() if ext_el else "").upper()
-    if not ext:
-        card_text = card.get_text(" ", strip=True).upper()
-        for fmt in ("EPUB", "PDF", "MOBI", "AZW3", "DJVU", "FB2", "TXT"):
-            if f" {fmt} " in f" {card_text} ":
-                ext = fmt
-                break
-
-    if not title:
-        return None
-
-    return {
-        "title": title,
-        "author": author or "未知作者",
-        "ext": ext,
-        "url": full_url,
-    }
-
-
-def parse_books_html(html: str, base_url: str, limit: int) -> list[dict[str, str]]:
-    """使用 BeautifulSoup 解析页面书目，支持多种常见列表容器"""
-    soup = BeautifulSoup(html, "html.parser")
-
-    page_title = _clean_text(soup.title.get_text() if soup.title else "")
-    logger.info("页面标题: %s | HTML 字符长度: %d", page_title or "<无标题>", len(html))
-
-    # 常见书目卡片/行选择器按优先级排列
-    candidate_selectors = [
-        "z-bookcard",
-        ".resItemBox",
-        ".book-item",
-        ".book-card",
-        '[data-book_id]',
-        "table tr",
-    ]
-
-    matched_cards: list[Tag] = []
-    used_selector = ""
-    for sel in candidate_selectors:
-        nodes = soup.select(sel)
-        # 过滤掉纯表头行
-        if sel == "table tr":
-            nodes = [n for n in nodes if n.find("td") and n.find("a")]
-        if nodes:
-            matched_cards = nodes
-            used_selector = sel
-            break
-
-    logger.info("匹配选择器: %s | 候选节点数: %d", used_selector or "<无匹配>", len(matched_cards))
+def fetch_simplified_books(session: requests.Session, limit: int, topic: str = "") -> list[dict[str, str]]:
+    """
+    通过公开书目检索接口获取中文图书记录，并过滤出简体中文书目。
+    若指定主题未凑够 limit 本，会自动补充其他主题。
+    """
+    topics = [topic] if topic else random.sample(DEFAULT_TOPICS, k=min(4, len(DEFAULT_TOPICS)))
+    if topic:
+        extra = [t for t in DEFAULT_TOPICS if t != topic]
+        random.shuffle(extra)
+        topics.extend(extra[:3])
 
     books: list[dict[str, str]] = []
-    seen_keys: set[tuple[str, str]] = set()
+    seen_titles: set[str] = set()
 
-    for card in matched_cards:
-        item = _extract_from_card(card, base_url)
-        if not item:
-            continue
-        key = (item["title"], item["url"])
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        books.append(item)
+    for q in topics:
         if len(books) >= limit:
             break
+        url = "https://openlibrary.org/search.json"
+        params = {"q": q, "limit": 30}
+        logger.info("正在检索主题 [%s] 获取中文书目...", q)
 
-    # 若卡片容器未命中，尝试退化提取包含 /book/ 的链接
-    if not books:
-        book_links = soup.select('a[href*="/book/"]')
-        logger.info("进入链接兜底解析，找到 /book/ 链接数: %d", len(book_links))
-        for a_tag in book_links:
-            t = _clean_text(a_tag.get("title") or a_tag.get_text())
-            href = _clean_text(a_tag.get("href"))
-            if not t or len(t) < 2 or not href:
+        try:
+            resp = session.get(url, params=params, timeout=20)
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.RequestException as exc:
+            logger.warning("请求书目接口失败 (主题=%s): %s", q, exc)
+            continue
+        except ValueError as exc:
+            logger.warning("解析书目 JSON 失败 (主题=%s): %s", q, exc)
+            continue
+
+        docs = data.get("docs") or []
+        for doc in docs:
+            title = (doc.get("title") or "").strip()
+            authors = doc.get("author_name") or []
+            author = ", ".join(str(a).strip() for a in authors[:2] if str(a).strip()) or "未知作者"
+            year = doc.get("first_publish_year")
+            key = (doc.get("key") or "").strip()
+            book_url = f"https://openlibrary.org{key}" if key else "https://openlibrary.org"
+
+            if not title or title in seen_titles:
                 continue
-            full_url = urljoin(base_url + "/", href)
-            key = (t, full_url)
-            if key in seen_keys:
+            if not is_simplified_chinese(title):
                 continue
-            seen_keys.add(key)
-            books.append({"title": t, "author": "未知作者", "ext": "", "url": full_url})
+
+            seen_titles.add(title)
+            ext = str(year) if year else ""
+            books.append(
+                {
+                    "title": title,
+                    "author": author,
+                    "ext": ext,
+                    "url": book_url,
+                }
+            )
             if len(books) >= limit:
                 break
 
-    logger.info("最终解析出有效书目数: %d", len(books))
-    return books
-
-
-def fetch_books(
-    session: requests.Session,
-    base_url: str,
-    path: str,
-    limit: int,
-    has_cookie: bool,
-) -> list[dict[str, str]]:
-    target_url = f"{base_url}{path}"
-    logger.info("正在请求书源站点: %s (目标数量: %d, 已带 Cookie: %s)", target_url, limit, has_cookie)
-
-    try:
-        resp = session.get(target_url, timeout=20, allow_redirects=True)
-        logger.info(
-            "响应状态: HTTP %d | 最终 URL: %s | 跳转次数: %d",
-            resp.status_code,
-            resp.url,
-            len(resp.history),
-        )
-        resp.raise_for_status()
-    except requests.RequestException as exc:
-        logger.error("请求书源站点失败: %s", exc)
-        return []
-
-    html = resp.text
-    lower_html = html.lower()
-    if any(k in lower_html for k in ("cf-browser-verification", "just a moment...", "challenge-platform", "sign in", "log in")):
-        logger.warning("检测到疑似登录页、人机验证或拦截页提示，可能导致书目为空")
-
-    books = parse_books_html(html, base_url, limit)
-    if not books:
-        snippet = " ".join(html[:600].split())
-        logger.warning("未解析到任何书目，HTML 片段预览: %s", snippet)
-
+    logger.info("最终筛选出简体中文书目数: %d", len(books))
     return books[:limit]
 
 
-def escape_markdown_v2(text: str) -> str:
-    """转义 Telegram MarkdownV2 保留字符"""
-    special_chars = r"_*[]()~`>#+-=|{}.!"
-    return "".join(f"\\{ch}" if ch in special_chars else ch for ch in text)
-
-
-def build_message(books: list[dict[str, str]], use_markdown_v2: bool = False) -> str:
-    if use_markdown_v2:
-        header = f"📚 *今日书单推荐（{len(books)} 本）*\n"
-        lines = [header]
-        for idx, book in enumerate(books, start=1):
-            title = escape_markdown_v2(book.get("title") or "未知书名")
-            author = escape_markdown_v2(book.get("author") or "未知作者")
-            ext = book.get("ext", "").strip()
-            url = book.get("url") or "https://z-library.sk"
-            tag = f" \\[{escape_markdown_v2(ext)}\\]" if ext else ""
-            lines.append(f"{idx}\\. *{title}*{tag} — {author}\n{escape_markdown_v2(url)}")
-        return "\n\n".join(lines)
-
-    lines = [f"📚 今日书单推荐（{len(books)} 本）\n"]
+def build_message(books: list[dict[str, str]]) -> str:
+    lines = [f"📚 今日简体中文书单（{len(books)} 本）\n"]
     for idx, book in enumerate(books, start=1):
         title = book.get("title") or "未知书名"
         author = book.get("author") or "未知作者"
         ext = book.get("ext", "").strip()
-        url = book.get("url") or "https://z-library.sk"
-        tag = f" [{ext}]" if ext else ""
+        url = book.get("url") or "https://openlibrary.org"
+        tag = f" ({ext})" if ext else ""
         lines.append(f"{idx}. {title}{tag} — {author}\n{url}")
     return "\n\n".join(lines)
 
@@ -292,27 +183,19 @@ def send_telegram_message(
     token: str,
     chat_id: str,
     text: str,
-    parse_mode: str | None = None,
     max_attempts: int = 3,
 ) -> dict[str, Any]:
-    """
-    发送 Telegram 消息，处理网络异常、HTTP 状态码、429 限流及 API 返回 ok=False 的情况。
-    """
     endpoint = f"https://api.telegram.org/bot{token}/sendMessage"
     payload: dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,
         "disable_web_page_preview": True,
     }
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
-
     last_error: Exception | None = None
 
     for attempt in range(1, max_attempts + 1):
         try:
             resp = session.post(endpoint, json=payload, timeout=20)
-
             if resp.status_code == 429:
                 retry_after = 5
                 try:
@@ -324,86 +207,46 @@ def send_telegram_message(
                 continue
 
             resp.raise_for_status()
-
-            try:
-                data = resp.json()
-            except ValueError as exc:
-                raise TelegramPushError(f"Telegram 返回非 JSON 响应: {resp.text[:200]}") from exc
-
+            data = resp.json()
             if not data.get("ok"):
-                description = data.get("description", "未知 API 错误")
-                error_code = data.get("error_code", "N/A")
-                raise TelegramPushError(f"Telegram API 拒绝请求 [code={error_code}]: {description}")
-
+                raise TelegramPushError(
+                    f"Telegram API 错误 [code={data.get('error_code', 'N/A')}]: {data.get('description', '未知错误')}"
+                )
             logger.info("Telegram 消息发送成功 (message_id=%s)", data.get("result", {}).get("message_id"))
             return data
-
-        except requests.Timeout as exc:
+        except (requests.RequestException, ValueError, TelegramPushError) as exc:
             last_error = exc
-            logger.warning("请求 Telegram 超时 (%d/%d): %s", attempt, max_attempts, exc)
-        except requests.RequestException as exc:
-            last_error = exc
-            logger.warning("请求 Telegram 网络异常 (%d/%d): %s", attempt, max_attempts, exc)
-        except TelegramPushError as exc:
-            last_error = exc
-            if parse_mode and ("can't parse entities" in str(exc).lower() or "parse entities" in str(exc).lower()):
-                logger.warning("Markdown 格式解析失败，切换为纯文本重试")
-                payload.pop("parse_mode", None)
-                parse_mode = None
-                continue
-            logger.error("Telegram 推送业务错误 (%d/%d): %s", attempt, max_attempts, exc)
+            logger.warning("推送尝试 (%d/%d) 失败: %s", attempt, max_attempts, exc)
+            if attempt < max_attempts:
+                time.sleep(2 * attempt)
 
-        if attempt < max_attempts:
-            sleep_sec = 2 * attempt
-            time.sleep(sleep_sec)
-
-    raise TelegramPushError(f"在 {max_attempts} 次尝试后仍未能推送消息") from last_error
+    raise TelegramPushError(f"重试 {max_attempts} 次后仍推送失败") from last_error
 
 
 def main() -> int:
     try:
         cfg = load_config()
     except ConfigError as exc:
-        logger.error("配置校验失败: %s", exc)
+        logger.error("配置错误: %s", exc)
         return 1
 
-    session = build_session(cookie=cfg["zlib_cookie"])
-
-    if cfg["test_mode"]:
-        logger.info("TEST_MODE 已开启，使用示例书目测试 Telegram 推送")
-        books = [
-            {
-                "title": "示例书目：深度工作",
-                "author": "Cal Newport",
-                "ext": "EPUB",
-                "url": cfg["zlib_url"],
-            }
-        ]
-    else:
-        books = fetch_books(
-            session=session,
-            base_url=cfg["zlib_url"],
-            path=cfg["zlib_path"],
-            limit=cfg["book_limit"],
-            has_cookie=bool(cfg["zlib_cookie"]),
-        )
+    session = build_session()
+    books = fetch_simplified_books(session=session, limit=cfg["book_limit"], topic=cfg["topic"])
 
     if not books:
-        logger.warning("本次未获取到可推送的书目，跳过发送")
+        logger.warning("本次未筛选出符合条件的简体中文书目，跳过推送")
         return 0
 
-    message = build_message(books, use_markdown_v2=False)
+    message = build_message(books)
     try:
         send_telegram_message(
             session=session,
             token=cfg["tg_token"],
             chat_id=cfg["tg_chat_id"],
             text=message,
-            parse_mode=None,
-            max_attempts=3,
         )
     except TelegramPushError as exc:
-        logger.error("最终推送失败: %s", exc)
+        logger.error("推送失败: %s", exc)
         return 1
 
     return 0
