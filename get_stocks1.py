@@ -100,10 +100,10 @@ def main():
         return
         
     # 2. 通过新浪财经接口筛选市值在 5000 亿美元以上的代码
-    large_cap_symbols = filter_by_market_cap(symbols, min_cap=50_000_000_000)
+    large_cap_symbols = filter_by_market_cap(symbols, min_cap=500_000_000_000)
     
     stock_list = [{"symbol": s} for s in sorted(large_cap_symbols)]
-    print(f"Total unique stocks with market cap > $50B: {len(stock_list)}")
+    print(f"Total unique stocks with market cap > $500B: {len(stock_list)}")
 
     # 3. 自动生成 GitHub Actions 需要的 issue_body.md 文件
     body_content = f"```json\n{json.dumps(stock_list, ensure_ascii=False)}\n```"
